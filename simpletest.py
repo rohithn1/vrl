@@ -2,9 +2,16 @@ import mujoco
 import numpy as np
 import matplotlib.pyplot as plt
 from robot_descriptions import go2_mj_description
+import os
 
-# Load model + data
-model = mujoco.MjModel.from_xml_path(go2_mj_description.MJCF_PATH)
+# Path to the scene.xml shipped with the Go2 model
+scene_path = os.path.join(
+    os.path.dirname(go2_mj_description.MJCF_PATH),
+    "scene.xml"
+)
+
+# --- Load model + data ---
+model = mujoco.MjModel.from_xml_path(scene_path)
 data = mujoco.MjData(model)
 
 # Create renderer
@@ -22,7 +29,7 @@ cam.elevation = -30
 cam.distance = 5.0
 cam.lookat[:] = [0, 0, 0.5]
 
-# --- IMPORTANT: step once to populate geometry ---
+# --- Step once to populate geometry ---
 mujoco.mj_forward(model, data)
 
 # Update scene with camera + options
@@ -33,4 +40,5 @@ img = renderer.render()
 print("Rendered image stats:", img.shape, img.min(), img.max())
 
 plt.imshow(img)
+plt.axis("off")
 plt.show()
