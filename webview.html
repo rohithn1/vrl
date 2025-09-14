@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <title>Go2 Stream (Interactive)</title>
+  <style>
+    body { margin: 0; background: #000; overflow: hidden; }
+    img { width: 100vw; height: 100vh; object-fit: contain; }
+  </style>
+</head>
+<body>
+  <img src="http://127.0.0.1:5000" alt="Go2 Stream">
+  <script>
+    let ws = new WebSocket("ws://127.0.0.1:8765");
+    let dragging = false, lastX = 0, lastY = 0;
+
+    document.addEventListener("mousedown", e => {
+      dragging = true; lastX = e.clientX; lastY = e.clientY;
+    });
+    document.addEventListener("mouseup", () => dragging = false);
+    document.addEventListener("mousemove", e => {
+      if (!dragging) return;
+      let dx = e.clientX - lastX;
+      let dy = e.clientY - lastY;
+      lastX = e.clientX; lastY = e.clientY;
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(dx + "," + dy);
+      }
+    });
+  </script>
+</body>
+</html>
