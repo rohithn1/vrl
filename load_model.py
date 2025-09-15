@@ -3,7 +3,7 @@ import threading
 import cv2
 import mujoco
 import numpy as np
-from flask import Flask, Response, render_template_string, request
+from flask import Flask, Response, render_template_string, request, jsonify
 import asyncio
 import websockets
 from robot_descriptions import go2_mj_description
@@ -20,8 +20,17 @@ latest_frame = None
 frame_lock = threading.Lock()
 simulation_event = threading.Event()
 data_lock = threading.Lock()
+# Object interaction state
+perturb = mujoco.MjvPerturb()
+mujoco.mjv_defaultPerturb(perturb)
+object_drag_active = False
+renderer = None
+render_recreate_renderer = False
 
 print("🔧 Loading model...", flush=True)
+# Prefer a scene from mujoco_menagerie if available
+MENAGERIE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "mujoco_menagerie"))
+
 scene_path = os.path.join(os.path.dirname(go2_mj_description.MJCF_PATH), "scene.xml")
 print(f"📄 Loading scene: {scene_path}", flush=True)
 model = mujoco.MjModel.from_xml_path(scene_path)
@@ -43,6 +52,25 @@ cam.lookat[:] = [0, 0, 0.5]
 
 # ---------------- Flask App ----------------
 app = Flask(__name__)
+
+# Utility: list scene xmls from mujoco_menagerie
+MENAGERIE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "mujoco_menagerie"))
+
+def find_scene_xmls():
+    scene_files = []
+    try:
+        if os.path.isdir(MENAGERIE_DIR):
+            for root, dirs, files in os.walk(MENAGERIE_DIR):
+                for fname in files:
+                    low = fname.lower()
+                    if low.endswith(".xml") and ("scene" in low):
+                        full = os.path.join(root, fname)
+                        label = os.path.relpath(full, MENAGERIE_DIR)
+                        scene_files.append({"label": label, "path": full})
+    except Exception:
+        pass
+    scene_files.sort(key=lambda x: x["label"].lower())
+    return scene_files
 
 HTML_PAGE = """
 <!DOCTYPE html>
@@ -123,24 +151,64 @@ HTML_PAGE = """
       opacity: 0.6;
       cursor: not-allowed;
     }
+    #sceneSelect {
+      position: absolute;
+      top: 16px;
+      left: 204px;
+      z-index: 20;
+      padding: 8px 10px;
+      border: none;
+      border-radius: 8px;
+      background: rgba(255,255,255,0.9);
+      color: #111;
+      font-size: 14px;
+      font-weight: 600;
+      box-shadow: 0 2px 8px rgba(0,0,0,0.3);
+      max-width: 40vw;
+    }
+    #sceneSelect[disabled] {
+      opacity: 0.6;
+      cursor: not-allowed;
+    }
   </style>
 </head>
 <body>
   <div class="container">
-    <img src="/video" alt="stream">
+    <img id="video" src="/video" alt="stream">
     <canvas id="overlay"></canvas>
     <button id="simulateBtn" disabled>Start</button>
     <button id="resetBtn" disabled>Reset</button>
+    <select id="sceneSelect" disabled></select>
   </div>
   <script>
     let ws = new WebSocket("ws://127.0.0.1:8765");
     let dragging = false;
     let lastX, lastY;
     let simRunning = false;
+    const currentScenePath = {{ current_scene | tojson }};
 
     const canvas = document.getElementById('overlay');
+    const imgEl = document.getElementById('video');
     const btn = document.getElementById('simulateBtn');
     const resetBtn = document.getElementById('resetBtn');
+    const sceneSelect = document.getElementById('sceneSelect');
+
+    async function loadScenes() {
+      try {
+        const res = await fetch('/scenes', { cache: 'no-store' });
+        const scenes = await res.json();
+        sceneSelect.innerHTML = '';
+        for (const s of scenes) {
+          const opt = document.createElement('option');
+          opt.value = s.path;
+          opt.textContent = s.label;
+          if (s.path === currentScenePath) opt.selected = true;
+          sceneSelect.appendChild(opt);
+        }
+      } catch (e) {
+        console.error('Failed to load scenes', e);
+      }
+    }
 
     function setButtonState() {
       btn.textContent = simRunning ? 'Stop' : 'Start';
@@ -149,11 +217,13 @@ HTML_PAGE = """
     ws.addEventListener('open', () => {
       btn.disabled = false;
       resetBtn.disabled = false;
+      sceneSelect.disabled = false;
     });
 
     ws.addEventListener('close', () => {
       btn.disabled = true;
       resetBtn.disabled = true;
+      sceneSelect.disabled = true;
     });
 
     btn.addEventListener('click', () => {
@@ -175,6 +245,14 @@ HTML_PAGE = """
       setButtonState();
     });
 
+    sceneSelect.addEventListener('change', () => {
+      if (ws.readyState !== WebSocket.OPEN) return;
+      const path = sceneSelect.value;
+      ws.send('SET_SCENE,' + path);
+      simRunning = false;
+      setButtonState();
+    });
+
     const ctx = canvas.getContext('2d');
 
     function resizeCanvas() {
@@ -185,20 +263,49 @@ HTML_PAGE = """
     resizeCanvas();
     window.addEventListener('resize', resizeCanvas);
 
+    function relXY(e) {
+      const rect = imgEl.getBoundingClientRect();
+      const iw = imgEl.naturalWidth || rect.width;
+      const ih = imgEl.naturalHeight || rect.height;
+      const vw = rect.width;
+      const vh = rect.height;
+      const fit = (getComputedStyle(imgEl).objectFit || 'cover').toLowerCase();
+      const scale = (fit === 'cover') ? Math.max(vw / iw, vh / ih) : Math.min(vw / iw, vh / ih);
+      const dispW = iw * scale;
+      const dispH = ih * scale;
+      const offX = (vw - dispW) * 0.5;
+      const offY = (vh - dispH) * 0.5;
+      const px = (e.clientX - rect.left) - offX;
+      const py = (e.clientY - rect.top) - offY;
+      const u = Math.max(0, Math.min(1, px / dispW));
+      const v = Math.max(0, Math.min(1, py / dispH));
+      return [u, v];
+    }
+
     canvas.addEventListener("mousedown", e => {
       dragging = true;
       lastX = e.clientX;
       lastY = e.clientY;
+      const [rx, ry] = relXY(e);
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(`DOWN,${rx},${ry},${e.button}`);
+      }
       e.preventDefault();
     });
 
     canvas.addEventListener("mouseup", e => {
       dragging = false;
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send('UP');
+      }
       e.preventDefault();
     });
 
     canvas.addEventListener("mouseleave", e => {
       dragging = false;
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send('UP');
+      }
       e.preventDefault();
     });
 
@@ -209,7 +316,7 @@ HTML_PAGE = """
       lastX = e.clientX;
       lastY = e.clientY;
       if (ws.readyState === WebSocket.OPEN) {
-        ws.send(dx + "," + dy);
+        ws.send(`MOVE,${dx},${dy}`);
       }
       e.preventDefault();
     });
@@ -222,12 +329,17 @@ HTML_PAGE = """
         dragging = true;
         lastX = e.touches[0].clientX;
         lastY = e.touches[0].clientY;
+        const rect = canvas.getBoundingClientRect();
+        const rx = (lastX - rect.left) / rect.width;
+        const ry = (lastY - rect.top) / rect.height;
+        if (ws.readyState === WebSocket.OPEN) ws.send(`DOWN,${rx},${ry},0`);
       }
       e.preventDefault();
     });
 
     canvas.addEventListener("touchend", e => {
       dragging = false;
+      if (ws.readyState === WebSocket.OPEN) ws.send('UP');
       e.preventDefault();
     });
 
@@ -238,12 +350,13 @@ HTML_PAGE = """
       lastX = e.touches[0].clientX;
       lastY = e.touches[0].clientY;
       if (ws.readyState === WebSocket.OPEN) {
-        ws.send(dx + "," + dy);
+        ws.send(`MOVE,${dx},${dy}`);
       }
       e.preventDefault();
     });
 
     setButtonState();
+    loadScenes();
   </script>
 </body>
 </html>
@@ -255,7 +368,11 @@ def log_req():
 
 @app.route("/viewer")
 def viewer():
-    return render_template_string(HTML_PAGE)
+    return render_template_string(HTML_PAGE, current_scene=scene_path)
+
+@app.route("/scenes")
+def list_scenes():
+    return jsonify(find_scene_xmls())
 
 def generate_stream():
     global latest_frame
@@ -299,8 +416,52 @@ def reset_simulation():
         mujoco.mj_forward(model, data)
     print("✅ Simulation reset", flush=True)
 
+# Load a new scene and safely rebuild model/data/scene/camera
+def load_scene(new_scene_path: str) -> bool:
+    global model, data, scene, cam, opt, render_recreate_renderer, scene_path, object_drag_active
+    print(f"🆕 Requested scene: {new_scene_path}", flush=True)
+    try:
+        new_model = mujoco.MjModel.from_xml_path(new_scene_path)
+        new_data = mujoco.MjData(new_model)
+        new_cam = mujoco.MjvCamera()
+        new_opt = mujoco.MjvOption()
+        new_scene = mujoco.MjvScene(new_model, maxgeom=10000)
+        mujoco.mjv_defaultCamera(new_cam)
+        mujoco.mjv_defaultOption(new_opt)
+        mujoco.mj_forward(new_model, new_data)
+        new_cam.azimuth = 90
+        new_cam.elevation = -20
+        new_cam.distance = 3.0
+        new_cam.lookat[:] = [0, 0, 0.5]
+
+        # Pause simulation while swapping
+        simulation_event.clear()
+        with data_lock:
+            model = new_model
+            data = new_data
+            cam = new_cam
+            opt = new_opt
+            scene = new_scene
+            scene_path = new_scene_path
+            try:
+                model.vis.global_.offwidth = int(WIDTH)
+                model.vis.global_.offheight = int(HEIGHT)
+                mujoco.mj_forward(model, data)
+            except Exception:
+                pass
+            mujoco.mjv_defaultPerturb(perturb)
+            object_drag_active = False
+            # Ask render loop to recreate renderer with the new model
+            render_recreate_renderer = True
+        print("✅ Scene loaded", flush=True)
+        return True
+    except Exception as e:
+        print(f"❌ Failed to load scene: {e}", flush=True)
+        return False
+
 # ---------------- WebSocket for Camera ----------------
 async def ws_handler(websocket):
+    global object_drag_active
     print("🌐 WebSocket client connected")
     try:
         async for msg in websocket:
@@ -324,16 +485,115 @@ async def ws_handler(websocket):
                 if msg == "SIM_RESET":
                     reset_simulation()
                     continue
-                dx, dy = map(float, msg.split(","))
-                mujoco.mjv_moveCamera(
-                    model,
-                    mujoco.mjtMouse.mjMOUSE_ROTATE_V,
-                    dx * 0.01,
-                    dy * 0.01,
-                    scene,
-                    cam
-                )
-                print(f"🎮 Camera moved {dx},{dy}")
+                if msg.startswith("SET_SCENE,"):
+                    path = msg.split(",", 1)[1]
+                    load_scene(path)
+                    continue
+                if msg.startswith("DOWN,"):
+                    parts = msg.split(",")
+                    relx = float(parts[1])
+                    rely = float(parts[2])
+                    button = int(parts[3]) if len(parts) > 3 else 0
+                    # MuJoCo expects origin at bottom-left: flip Y from DOM top-left origin
+                    rely = 1.0 - rely
+                    # Attempt object selection
+                    aspect = float(WIDTH) / float(HEIGHT)
+                    selpnt = np.zeros(3)
+                    geomid = np.array([-1], dtype=np.int32)
+                    skinid = np.array([-1], dtype=np.int32)
+                    with data_lock:
+                        try:
+                            mujoco.mjv_updateScene(model, data, opt, perturb, cam, mujoco.mjtCatBit.mjCAT_ALL, scene)
+                            mujoco.mjv_select(model, data, opt, aspect, relx, rely, scene, selpnt, geomid, skinid)
+                            sel_body = -1
+                            if skinid[0] >= 0:
+                                sid = int(skinid[0])
+                                if model.nskin > sid:
+                                    sel_body = int(model.skin_bodyid[sid])
+                            elif geomid[0] >= 0:
+                                gid = int(geomid[0])
+                                sel_body = int(model.geom_bodyid[gid])
+                            if sel_body >= 0:
+                                object_drag_active = True
+                                perturb.select = sel_body
+                                # Right-click -> rotate, else translate
+                                if button == 2:
+                                    perturb.active = int(mujoco.mjtPertBit.mjPERT_ROTATE)
+                                else:
+                                    perturb.active = int(mujoco.mjtPertBit.mjPERT_TRANSLATE)
+                                try:
+                                    mujoco.mjv_initPerturb(model, data, perturb)
+                                except Exception:
+                                    pass
+                                print(f"🖱️ Selected body {sel_body} at {relx:.3f},{1.0 - rely:.3f}")
+                            else:
+                                object_drag_active = False
+                                print(f"ℹ️ No hit at {relx:.3f},{1.0 - rely:.3f} (geomid={geomid[0]}, skinid={skinid[0]})")
+                        except Exception as e:
+                            object_drag_active = False
+                            print("⚠️ Selection failed:", e)
+                    continue
+                if msg == "UP":
+                    object_drag_active = False
+                    perturb.active = 0
+                    perturb.select = -1
+                    continue
+                if msg.startswith("MOVE,"):
+                    parts = msg.split(",")
+                    dx = float(parts[1])
+                    dy = float(parts[2])
+                    if object_drag_active:
+                        with data_lock:
+                            try:
+                                mujoco.mjv_movePerturb(
+                                    model,
+                                    data,
+                                    mujoco.mjtMouse.mjMOUSE_MOVE_V,
+                                    dx * 0.01,
+                                    dy * 0.01,
+                                    scene,
+                                    cam,
+                                    perturb
+                                )
+                                mujoco.mjv_applyPerturbPose(model, data, perturb, 1)
+                                mujoco.mj_forward(model, data)
+                                mujoco.mjv_updateScene(model, data, opt, perturb, cam, mujoco.mjtCatBit.mjCAT_ALL, scene)
+                            except Exception as e:
+                                print("⚠️ Perturb move failed:", e)
+                    else:
+                        # Fallback to camera move
+                        mujoco.mjv_moveCamera(
+                            model,
+                            mujoco.mjtMouse.mjMOUSE_ROTATE_V,
+                            dx * 0.01,
+                            dy * 0.01,
+                            scene,
+                            cam
+                        )
+                        with data_lock:
+                            try:
+                                mujoco.mjv_updateScene(model, data, opt, perturb, cam, mujoco.mjtCatBit.mjCAT_ALL, scene)
+                            except Exception:
+                                pass
+                    continue
+                # Backward-compatible plain dx,dy camera messages
+                if "," in msg:
+                    dx, dy = map(float, msg.split(","))
+                    mujoco.mjv_moveCamera(
+                        model,
+                        mujoco.mjtMouse.mjMOUSE_ROTATE_V,
+                        dx * 0.01,
+                        dy * 0.01,
+                        scene,
+                        cam
+                    )
+                    with data_lock:
+                        try:
+                            mujoco.mjv_updateScene(model, data, opt, perturb, cam, mujoco.mjtCatBit.mjCAT_ALL, scene)
+                        except Exception:
+                            pass
+                    print(f"🎮 Camera moved {dx},{dy}")
+                    continue
             except Exception as e:
                 print("⚠️ Bad WS message:", msg, e)
     except Exception as e:
@@ -370,7 +630,7 @@ def simulation_loop():
 
 # ---------------- Render Loop ----------------
 def render_loop():
-    global latest_frame
+    global latest_frame, WIDTH, HEIGHT, renderer, render_recreate_renderer
     print("🎞️ render_loop starting...", flush=True)
 
     # Get screen dimensions dynamically
@@ -431,6 +691,22 @@ def render_loop():
 
     frame_id = 0
     while True:
+        # Allow renderer recreation when a new scene/model is loaded
+        if render_recreate_renderer:
+            with data_lock:
+                try:
+                    model.vis.global_.offwidth = int(WIDTH)
+                    model.vis.global_.offheight = int(HEIGHT)
+                    mujoco.mj_forward(model, data)
+                except Exception:
+                    pass
+                try:
+                    renderer = mujoco.Renderer(model, width=WIDTH, height=HEIGHT)
+                    print("🔁 Renderer recreated", flush=True)
+                except Exception as e:
+                    print(f"❌ Renderer recreate failed: {e}", flush=True)
+                render_recreate_renderer = False
+
         # Only render; simulation runs in its own thread
         with data_lock:
             renderer.update_scene(data, cam, opt)
