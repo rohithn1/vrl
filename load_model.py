@@ -222,7 +222,7 @@ HTML_PAGE = """
     #jointsPanel .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, \"Liberation Mono\", \"Courier New\", monospace; }
     #jointSliders { margin-top: 8px; }
     .sliderRow { display: grid; grid-template-columns: 1fr 160px 64px; align-items: center; gap: 8px; padding: 4px 0; border-bottom: 1px solid rgba(255,255,255,0.1); }
-    .sliderRow input[type=range] { width: 100%; }
+    .sliderRow input[type=range] { width: 100%; cursor: pointer; }
     .sliderRow .mono { text-align: right; }
   </style>
 </head>
@@ -251,6 +251,8 @@ HTML_PAGE = """
     const currentScenePath = {{ current_scene | tojson }};
     const fps = {{ fps }};
 
+    let uiInitialized = false;
+
     const canvas = document.getElementById('overlay');
     const imgEl = document.getElementById('video');
     const btn = document.getElementById('simulateBtn');
@@ -261,11 +263,11 @@ HTML_PAGE = """
     let jointsTimer = null;
     let pinchStartDist = null; // for touch screens
     let gestureLastScale = null; // for trackpad pinch (WebKit gesture)
+    const activeSliderIds = new Set();
 
     function renderJoints(rows) {
       if (!Array.isArray(rows)) return;
       const frag = document.createDocumentFragment();
-      const slidersFrag = document.createDocumentFragment();
       for (const j of rows) {
         const tr = document.createElement('tr');
         tr.innerHTML = `
@@ -276,32 +278,41 @@ HTML_PAGE = """
           <td class="mono">${j.upper != null ? j.upper.toFixed(4) : ''}</td>
         `;
         frag.appendChild(tr);
-
-        if (j.type === 'hinge' || j.type === 'slide') {
-          const row = document.createElement('div');
-          row.className = 'sliderRow';
-          const label = document.createElement('div');
-          label.textContent = j.name ?? '';
-          const input = document.createElement('input');
-          input.type = 'range';
-          const lower = Number.isFinite(j.lower) ? j.lower : -Math.PI;
-          const upper = Number.isFinite(j.upper) ? j.upper : Math.PI;
-          input.min = lower;
-          input.max = upper;
-          input.step = (upper - lower) / 200 || 0.001;
-          input.value = (j.current != null) ? j.current : lower;
-          input.dataset.index = j.index;
-          const val = document.createElement('div');
-          val.className = 'mono';
-          val.textContent = (j.current != null) ? j.current.toFixed(4) : '';
-          row.appendChild(label);
-          row.appendChild(input);
-          row.appendChild(val);
-          slidersFrag.appendChild(row);
-        }
       }
       jointsBody.replaceChildren(frag);
-      slidersContainer.replaceChildren(slidersFrag);
+    }
+
+    function maybeInitSliders(rows) {
+      if (!Array.isArray(rows)) return;
+      const targets = rows.filter(j => j.type === 'hinge' || j.type === 'slide');
+      const existing = slidersContainer.querySelectorAll('.sliderRow');
+      if (uiInitialized && existing.length === targets.length) return;
+      const frag = document.createDocumentFragment();
+      for (const j of targets) {
+        const row = document.createElement('div');
+        row.className = 'sliderRow';
+        const label = document.createElement('div');
+        label.textContent = j.name ?? '';
+        const input = document.createElement('input');
+        input.type = 'range';
+        const lower = Number.isFinite(j.lower) ? j.lower : -Math.PI;
+        const upper = Number.isFinite(j.upper) ? j.upper : Math.PI;
+        input.min = lower;
+        input.max = upper;
+        input.step = (upper - lower) / 200 || 0.001;
+        input.value = (j.current != null) ? j.current : lower;
+        input.dataset.index = j.index;
+        const val = document.createElement('div');
+        val.className = 'mono';
+        val.textContent = (j.current != null) ? j.current.toFixed(4) : '';
+        row.appendChild(label);
+        row.appendChild(input);
+        row.appendChild(val);
+        frag.appendChild(row);
+      }
+      slidersContainer.replaceChildren(frag);
+      bindSliderEvents();
+      uiInitialized = true;
     }
 
     async function fetchJoints() {
@@ -309,6 +320,7 @@ HTML_PAGE = """
         const res = await fetch('/joints', { cache: 'no-store' });
         const rows = await res.json();
         renderJoints(rows);
+        maybeInitSliders(rows);
         // Update slider values live without rebuilding DOM for smoother UI
         const sliderRows = slidersContainer.querySelectorAll('.sliderRow');
         for (const row of sliderRows) {
@@ -318,6 +330,7 @@ HTML_PAGE = """
           const idx = Number(input.dataset.index);
           const j = rows.find(r => r.index === idx);
           if (!j) continue;
+          if (activeSliderIds.has(`j-${idx}`)) continue; // don't overwrite while dragging
           if (typeof j.current === 'number' && !Number.isNaN(j.current)) {
             input.value = j.current;
             val.textContent = j.current.toFixed(4);
@@ -393,6 +406,7 @@ HTML_PAGE = """
       ws.send('SET_SCENE,' + path);
       simRunning = false;
       setButtonState();
+      uiInitialized = false; // force slider re-init for new scene
       // wait a bit for the new model to swap, then refresh
       setTimeout(fetchJoints, 400);
     });
@@ -554,6 +568,57 @@ HTML_PAGE = """
       gestureLastScale = scale;
     }, { passive: false });
     window.addEventListener('gestureend', () => { gestureLastScale = null; }, { passive: true });
+
+    function bindSliderEvents() {
+      const sliderRows = slidersContainer.querySelectorAll('.sliderRow');
+      for (const row of sliderRows) {
+        const input = row.querySelector('input[type="range"]');
+        const val = row.querySelector('.mono');
+        if (!input || !val) continue;
+        const idx = Number(input.dataset.index);
+        const sliderId = `j-${idx}`;
+
+        // Ensure native dragging works
+        input.style.touchAction = 'auto';
+        input.style.pointerEvents = 'auto';
+
+        const send = () => {
+          const v = parseFloat(input.value);
+          val.textContent = Number.isFinite(v) ? v.toFixed(4) : '';
+          if (ws.readyState === WebSocket.OPEN) ws.send(`SET_JOINT,${idx},${v}`);
+        };
+
+        // Native drag emits input continuously; use it
+        input.addEventListener('input', send);
+        input.addEventListener('change', send);
+
+        // Restore robust pointer-driven dragging so zoom works and sliders still drag smoothly
+        input.addEventListener('pointerdown', e => {
+          activeSliderIds.add(sliderId);
+          try { input.setPointerCapture(e.pointerId); } catch (_) {}
+          send();
+        });
+        input.addEventListener('pointermove', e => {
+          if (!activeSliderIds.has(sliderId)) return;
+          send();
+        });
+        const endDrag = e => {
+          activeSliderIds.delete(sliderId);
+          try { input.releasePointerCapture(e.pointerId); } catch (_) {}
+        };
+        input.addEventListener('pointerup', endDrag);
+        input.addEventListener('pointercancel', endDrag);
+        input.addEventListener('lostpointercapture', endDrag);
+
+        // Also track mouse/touch for broader compatibility
+        input.addEventListener('mousedown', () => { activeSliderIds.add(sliderId); });
+        input.addEventListener('mouseup', () => { activeSliderIds.delete(sliderId); });
+        input.addEventListener('mouseleave', () => { activeSliderIds.delete(sliderId); });
+        input.addEventListener('touchstart', () => { activeSliderIds.add(sliderId); }, { passive: true });
+        input.addEventListener('touchend', () => { activeSliderIds.delete(sliderId); }, { passive: true });
+        input.addEventListener('touchcancel', () => { activeSliderIds.delete(sliderId); }, { passive: true });
+      }
+    }
 
     setButtonState();
     loadScenes();
@@ -778,6 +843,28 @@ async def ws_handler(websocket):
                             cam.distance = float(max(0.05, min(100.0, cam.distance * scale)))
                             mujoco.mjv_updateScene(model, data, opt, perturb, cam, mujoco.mjtCatBit.mjCAT_ALL, scene)
                             print(f"🔍 Zoom delta={delta:.3f} scale={scale:.5f} dist={cam.distance:.4f}")
+                        except Exception:
+                            pass
+                    continue
+                if msg.startswith("SET_JOINT,"):
+                    parts = msg.split(",")
+                    try:
+                        idx = int(parts[1])
+                        value = float(parts[2])
+                    except Exception:
+                        continue
+                    with data_lock:
+                        try:
+                            if 0 <= idx < model.njnt:
+                                qpos_adr = int(model.jnt_qposadr[idx])
+                                if 0 <= qpos_adr < model.nq:
+                                    lower, upper = model.jnt_range[idx]
+                                    # Clamp only if range is valid (upper > lower)
+                                    if upper > lower:
+                                        value = max(float(lower), min(float(upper), value))
+                                    data.qpos[qpos_adr] = value
+                                    mujoco.mj_forward(model, data)
+                                    mujoco.mjv_updateScene(model, data, opt, perturb, cam, mujoco.mjtCatBit.mjCAT_ALL, scene)
                         except Exception:
                             pass
                     continue
