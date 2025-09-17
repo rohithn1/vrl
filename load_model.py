@@ -28,6 +28,12 @@ object_drag_active = False
 renderer = None
 render_recreate_renderer = False
 
+# Highlight state
+highlight_body_id = -1
+highlighted_geom_ids = set()
+saved_geom_rgba = {}
+highlight_expire_time = 0.0
+
 # Joint cache
 JOINT_TYPES = ["free", "ball", "slide", "hinge"]
 joints_info = []
@@ -200,7 +206,7 @@ HTML_PAGE = """
       right: 16px;
       z-index: 20;
       max-height: 60vh;
-      width: 360px;
+      width: 520px;
       overflow-y: auto;
       overflow-x: hidden;
       padding: 8px;
@@ -216,12 +222,9 @@ HTML_PAGE = """
     #jointsPanel::-webkit-scrollbar { width: 8px; }
     #jointsPanel::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.35); border-radius: 8px; }
     #jointsPanel::-webkit-scrollbar-track { background: transparent; }
-    #jointsPanel table { width: 100%; border-collapse: collapse; }
-    #jointsPanel th, #jointsPanel td { padding: 4px 6px; border-bottom: 1px solid rgba(255,255,255,0.15); text-align: left; }
-    #jointsPanel th { position: sticky; top: 0; background: rgba(0,0,0,0.7); }
     #jointsPanel .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, \"Liberation Mono\", \"Courier New\", monospace; }
     #jointSliders { margin-top: 8px; }
-    .sliderRow { display: grid; grid-template-columns: 1fr 160px 64px; align-items: center; gap: 8px; padding: 4px 0; border-bottom: 1px solid rgba(255,255,255,0.1); }
+    .sliderRow { display: grid; grid-template-columns: 1fr 64px 160px 64px; align-items: center; gap: 8px; padding: 4px 0; border-bottom: 1px solid rgba(255,255,255,0.1); }
     .sliderRow input[type=range] { width: 100%; cursor: pointer; }
     .sliderRow .mono { text-align: right; }
   </style>
@@ -230,12 +233,6 @@ HTML_PAGE = """
   <div class="container">
     <img id="video" src="/video" alt="stream">
     <div id="jointsPanel">
-      <table>
-        <thead>
-          <tr><th>Name</th><th>Type</th><th>Current</th><th>Lower</th><th>Upper</th></tr>
-        </thead>
-        <tbody id="jointsBody"></tbody>
-      </table>
       <div id="jointSliders"></div>
     </div>
     <canvas id="overlay"></canvas>
@@ -258,7 +255,7 @@ HTML_PAGE = """
     const btn = document.getElementById('simulateBtn');
     const resetBtn = document.getElementById('resetBtn');
     const sceneSelect = document.getElementById('sceneSelect');
-    const jointsBody = document.getElementById('jointsBody');
+    // removed table body; only sliders are shown
     const slidersContainer = document.getElementById('jointSliders');
     let jointsTimer = null;
     let pinchStartDist = null; // for touch screens
@@ -266,20 +263,7 @@ HTML_PAGE = """
     const activeSliderIds = new Set();
 
     function renderJoints(rows) {
-      if (!Array.isArray(rows)) return;
-      const frag = document.createDocumentFragment();
-      for (const j of rows) {
-        const tr = document.createElement('tr');
-        tr.innerHTML = `
-          <td>${j.name ?? ''}</td>
-          <td>${j.type ?? ''}</td>
-          <td class="mono">${j.current != null ? j.current.toFixed(4) : ''}</td>
-          <td class="mono">${j.lower != null ? j.lower.toFixed(4) : ''}</td>
-          <td class="mono">${j.upper != null ? j.upper.toFixed(4) : ''}</td>
-        `;
-        frag.appendChild(tr);
-      }
-      jointsBody.replaceChildren(frag);
+      // table removed; no-op
     }
 
     function maybeInitSliders(rows) {
@@ -293,6 +277,12 @@ HTML_PAGE = """
         row.className = 'sliderRow';
         const label = document.createElement('div');
         label.textContent = j.name ?? '';
+        label.className = 'label';
+        label.style.cursor = 'pointer';
+        label.title = 'Highlight this joint body';
+        const type = document.createElement('div');
+        type.className = 'mono';
+        type.textContent = j.type ?? '';
         const input = document.createElement('input');
         input.type = 'range';
         const lower = Number.isFinite(j.lower) ? j.lower : -Math.PI;
@@ -306,8 +296,13 @@ HTML_PAGE = """
         val.className = 'mono';
         val.textContent = (j.current != null) ? j.current.toFixed(4) : '';
         row.appendChild(label);
+        row.appendChild(type);
         row.appendChild(input);
         row.appendChild(val);
+        label.addEventListener('click', (e) => {
+          if (ws.readyState === WebSocket.OPEN) ws.send(`HILITE,${j.index}`);
+          e.stopPropagation();
+        });
         frag.appendChild(row);
       }
       slidersContainer.replaceChildren(frag);
@@ -319,17 +314,18 @@ HTML_PAGE = """
       try {
         const res = await fetch('/joints', { cache: 'no-store' });
         const rows = await res.json();
-        renderJoints(rows);
         maybeInitSliders(rows);
         // Update slider values live without rebuilding DOM for smoother UI
         const sliderRows = slidersContainer.querySelectorAll('.sliderRow');
         for (const row of sliderRows) {
           const input = row.querySelector('input[type="range"]');
-          const val = row.querySelector('.mono');
-          if (!input || !val) continue;
+          const val = row.lastElementChild; // last col is value
+          const type = row.children[1]; // second col is type
+          if (!input || !val || !type) continue;
           const idx = Number(input.dataset.index);
           const j = rows.find(r => r.index === idx);
           if (!j) continue;
+          type.textContent = j.type ?? '';
           if (activeSliderIds.has(`j-${idx}`)) continue; // don't overwrite while dragging
           if (typeof j.current === 'number' && !Number.isNaN(j.current)) {
             input.value = j.current;
@@ -755,7 +751,7 @@ def load_scene(new_scene_path: str) -> bool:
 
 # ---------------- WebSocket for Camera ----------------
 async def ws_handler(websocket):
-    global object_drag_active
+    global object_drag_active, highlight_body_id, highlighted_geom_ids, saved_geom_rgba, highlight_expire_time
     # print("🌐 WebSocket client connected")
     try:
         async for msg in websocket:
@@ -782,6 +778,28 @@ async def ws_handler(websocket):
                 if msg.startswith("SET_SCENE,"):
                     path = msg.split(",", 1)[1]
                     load_scene(path)
+                    continue
+                if msg.startswith("HILITE,"):
+                    # Message: HILITE,<joint_index>
+                    try:
+                        jidx = int(msg.split(",", 1)[1])
+                    except Exception:
+                        continue
+                    with data_lock:
+                        try:
+                            # Map joint -> body via joint's body id
+                            if 0 <= jidx < model.njnt:
+                                bid = int(model.jnt_bodyid[jidx])
+                                # Clear previous highlight immediately
+                                for gid in list(highlighted_geom_ids):
+                                    if gid in saved_geom_rgba:
+                                        model.geom_rgba[gid] = saved_geom_rgba[gid]
+                                highlighted_geom_ids.clear()
+                                saved_geom_rgba.clear()
+                                highlight_body_id = bid
+                                highlight_expire_time = time.time() + 1.0
+                        except Exception:
+                            pass
                     continue
                 if msg.startswith("DOWN,"):
                     parts = msg.split(",")
@@ -963,7 +981,7 @@ def simulation_loop():
 
 # ---------------- Render Loop ----------------
 def render_loop():
-    global latest_frame, WIDTH, HEIGHT, renderer, render_recreate_renderer
+    global latest_frame, WIDTH, HEIGHT, renderer, render_recreate_renderer, highlighted_geom_ids, saved_geom_rgba, highlight_body_id, highlight_expire_time
     # print("🎞️ render_loop starting...", flush=True)
 
     # Get screen dimensions dynamically
@@ -1044,8 +1062,40 @@ def render_loop():
 
         # Only render; simulation runs in its own thread
         with data_lock:
+            # Apply highlight coloring if needed
+            if highlight_body_id is not None and highlight_body_id >= 0:
+                try:
+                    # Iterate geoms and find those attached to the highlighted body
+                    for gid in range(model.ngeom):
+                        if int(model.geom_bodyid[gid]) == int(highlight_body_id):
+                            if gid not in highlighted_geom_ids:
+                                # Save original RGBA
+                                saved_geom_rgba[gid] = np.copy(model.geom_rgba[gid])
+                                highlighted_geom_ids.add(gid)
+                            # Set a bright highlight color (e.g., yellow)
+                            model.geom_rgba[gid] = np.array([1.0, 1.0, 0.2, 1.0], dtype=np.float32)
+                except Exception:
+                    pass
             renderer.update_scene(data, cam, opt)
+            # Force scene update so geom_rgba changes are visible
+            try:
+                mujoco.mjv_updateScene(model, data, opt, perturb, cam, mujoco.mjtCatBit.mjCAT_ALL, scene)
+            except Exception:
+                pass
             img = renderer.render()
+            # Restore original colors after rendering
+            if highlighted_geom_ids:
+                try:
+                    for gid in list(highlighted_geom_ids):
+                        if gid in saved_geom_rgba:
+                            model.geom_rgba[gid] = saved_geom_rgba[gid]
+                    # If expired, clear highlight state; else keep state for next frame flash
+                    if time.time() >= highlight_expire_time:
+                        highlighted_geom_ids.clear()
+                        saved_geom_rgba.clear()
+                        highlight_body_id = -1
+                except Exception:
+                    pass
         ok, jpg = cv2.imencode(".jpg", img[..., ::-1])
         if ok:
             with frame_lock:
