@@ -3,6 +3,7 @@ import threading
 import cv2
 import mujoco
 import numpy as np
+import math
 from flask import Flask, Response, render_template_string, request, jsonify
 import asyncio
 import websockets
@@ -27,6 +28,10 @@ object_drag_active = False
 renderer = None
 render_recreate_renderer = False
 
+# Joint cache
+JOINT_TYPES = ["free", "ball", "slide", "hinge"]
+joints_info = []
+
 print("🔧 Loading model...", flush=True)
 # Prefer a scene from mujoco_menagerie if available
 MENAGERIE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "mujoco_menagerie"))
@@ -43,6 +48,22 @@ scene = mujoco.MjvScene(model, maxgeom=10000)
 mujoco.mjv_defaultCamera(cam)
 mujoco.mjv_defaultOption(opt)
 mujoco.mj_forward(model, data)
+
+# Initialize joints cache for the initial model
+joints_info = []  # reset explicitly in case of reloads
+for i in range(model.njnt):
+    jname = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_JOINT, i)
+    jtype = JOINT_TYPES[int(model.jnt_type[i])]
+    qpos_adr = int(model.jnt_qposadr[i])
+    lower, upper = model.jnt_range[i]
+    joints_info.append({
+        "index": int(i),
+        "name": jname,
+        "type": jtype,
+        "qpos_adr": qpos_adr,
+        "lower": float(lower),
+        "upper": float(upper),
+    })
 
 # Camera defaults
 cam.azimuth = 90
@@ -109,6 +130,8 @@ HTML_PAGE = """
       height: 100%;
       z-index: 10;
       cursor: grab;
+      touch-action: none;
+      overscroll-behavior: none;
     }
     #overlay:active {
       cursor: grabbing;
@@ -170,6 +193,27 @@ HTML_PAGE = """
       opacity: 0.6;
       cursor: not-allowed;
     }
+    /* Joints panel */
+    #jointsPanel {
+      position: absolute;
+      top: 60px;
+      right: 16px;
+      z-index: 20;
+      max-height: 60vh;
+      width: 360px;
+      overflow: auto;
+      padding: 8px;
+      border-radius: 8px;
+      background: rgba(0,0,0,0.55);
+      color: #fff;
+      backdrop-filter: blur(4px);
+      box-shadow: 0 2px 8px rgba(0,0,0,0.3);
+      font-size: 12px;
+    }
+    #jointsPanel table { width: 100%; border-collapse: collapse; }
+    #jointsPanel th, #jointsPanel td { padding: 4px 6px; border-bottom: 1px solid rgba(255,255,255,0.15); text-align: left; }
+    #jointsPanel th { position: sticky; top: 0; background: rgba(0,0,0,0.7); }
+    #jointsPanel .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, \"Liberation Mono\", \"Courier New\", monospace; }
   </style>
 </head>
 <body>
@@ -179,6 +223,14 @@ HTML_PAGE = """
     <button id="simulateBtn" disabled>Start</button>
     <button id="resetBtn" disabled>Reset</button>
     <select id="sceneSelect" disabled></select>
+    <div id="jointsPanel">
+      <table>
+        <thead>
+          <tr><th>Name</th><th>Type</th><th>Current</th><th>Lower</th><th>Upper</th></tr>
+        </thead>
+        <tbody id="jointsBody"></tbody>
+      </table>
+    </div>
   </div>
   <script>
     let ws = new WebSocket("ws://127.0.0.1:8765");
@@ -186,12 +238,48 @@ HTML_PAGE = """
     let lastX, lastY;
     let simRunning = false;
     const currentScenePath = {{ current_scene | tojson }};
+    const fps = {{ fps }};
 
     const canvas = document.getElementById('overlay');
     const imgEl = document.getElementById('video');
     const btn = document.getElementById('simulateBtn');
     const resetBtn = document.getElementById('resetBtn');
     const sceneSelect = document.getElementById('sceneSelect');
+    const jointsBody = document.getElementById('jointsBody');
+    let jointsTimer = null;
+    let pinchStartDist = null; // for touch screens
+    let gestureLastScale = null; // for trackpad pinch (WebKit gesture)
+
+    function renderJoints(rows) {
+      if (!Array.isArray(rows)) return;
+      const frag = document.createDocumentFragment();
+      for (const j of rows) {
+        const tr = document.createElement('tr');
+        tr.innerHTML = `
+          <td>${j.name ?? ''}</td>
+          <td>${j.type ?? ''}</td>
+          <td class="mono">${j.current != null ? j.current.toFixed(4) : ''}</td>
+          <td class="mono">${j.lower != null ? j.lower.toFixed(4) : ''}</td>
+          <td class="mono">${j.upper != null ? j.upper.toFixed(4) : ''}</td>
+        `;
+        frag.appendChild(tr);
+      }
+      jointsBody.replaceChildren(frag);
+    }
+
+    async function fetchJoints() {
+      try {
+        const res = await fetch('/joints', { cache: 'no-store' });
+        const rows = await res.json();
+        renderJoints(rows);
+      } catch (e) {}
+    }
+
+    function ensureJointsPolling() {
+      if (jointsTimer) return;
+      const interval = Math.max(5, Math.floor(1000 / Math.max(1, fps || 60)));
+      jointsTimer = setInterval(fetchJoints, interval);
+    }
 
     async function loadScenes() {
       try {
@@ -218,6 +306,8 @@ HTML_PAGE = """
       btn.disabled = false;
       resetBtn.disabled = false;
       sceneSelect.disabled = false;
+      ensureJointsPolling();
+      fetchJoints();
     });
 
     ws.addEventListener('close', () => {
@@ -243,6 +333,7 @@ HTML_PAGE = """
       ws.send('SIM_RESET');
       simRunning = false;
       setButtonState();
+      fetchJoints();
     });
 
     sceneSelect.addEventListener('change', () => {
@@ -251,6 +342,8 @@ HTML_PAGE = """
       ws.send('SET_SCENE,' + path);
       simRunning = false;
       setButtonState();
+      // wait a bit for the new model to swap, then refresh
+      setTimeout(fetchJoints, 400);
     });
 
     const ctx = canvas.getContext('2d');
@@ -333,30 +426,83 @@ HTML_PAGE = """
         const rx = (lastX - rect.left) / rect.width;
         const ry = (lastY - rect.top) / rect.height;
         if (ws.readyState === WebSocket.OPEN) ws.send(`DOWN,${rx},${ry},0`);
+        pinchStartDist = null;
+      } else if (e.touches.length === 2) {
+        dragging = false;
+        const dx = e.touches[1].clientX - e.touches[0].clientX;
+        const dy = e.touches[1].clientY - e.touches[0].clientY;
+        pinchStartDist = Math.hypot(dx, dy);
       }
       e.preventDefault();
     });
 
     canvas.addEventListener("touchend", e => {
-      dragging = false;
+      if (e.touches.length === 0) dragging = false;
+      if (e.touches.length < 2) pinchStartDist = null;
       if (ws.readyState === WebSocket.OPEN) ws.send('UP');
       e.preventDefault();
     });
 
     canvas.addEventListener("touchmove", e => {
-      if (!dragging || e.touches.length !== 1) return;
-      let dx = e.touches[0].clientX - lastX;
-      let dy = e.touches[0].clientY - lastY;
-      lastX = e.touches[0].clientX;
-      lastY = e.touches[0].clientY;
-      if (ws.readyState === WebSocket.OPEN) {
-        ws.send(`MOVE,${dx},${dy}`);
+      if (e.touches.length === 2) {
+        const dx = e.touches[1].clientX - e.touches[0].clientX;
+        const dy = e.touches[1].clientY - e.touches[0].clientY;
+        const dist = Math.hypot(dx, dy);
+        if (pinchStartDist != null) {
+          const delta = (pinchStartDist - dist) * 2.0; // positive -> pinch in -> zoom out
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send('ZOOM,' + delta);
+          }
+        }
+        pinchStartDist = dist;
+      } else if (dragging && e.touches.length === 1) {
+        let dx = e.touches[0].clientX - lastX;
+        let dy = e.touches[0].clientY - lastY;
+        lastX = e.touches[0].clientX;
+        lastY = e.touches[0].clientY;
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(`MOVE,${dx},${dy}`);
+        }
       }
       e.preventDefault();
     });
 
+    // Zoom via wheel (mouse scroll) and trackpad pinch (wheel event)
+    // Use a window-level wheel listener so the event isn't swallowed by the image overlay
+    window.addEventListener('wheel', e => {
+      if (ws.readyState !== WebSocket.OPEN) return;
+      e.preventDefault();
+      // Normalize delta; ctrlKey often indicates pinch-zoom on trackpads
+      let delta = e.deltaY || 0;
+      if (e.deltaMode === 1) delta *= 16; // DOM_DELTA_LINE -> approx pixels
+      else if (e.deltaMode === 2) delta *= 120; // DOM_DELTA_PAGE
+      if (e.ctrlKey) delta *= 2.0; // amplify pinch
+      ws.send('ZOOM,' + delta);
+    }, { passive: false });
+
+    // WebKit gesture events (Safari macOS trackpad pinch)
+    window.addEventListener('gesturestart', e => {
+      e.preventDefault();
+      gestureLastScale = e.scale || 1;
+    }, { passive: false });
+    window.addEventListener('gesturechange', e => {
+      if (ws.readyState !== WebSocket.OPEN) return;
+      e.preventDefault();
+      // scale > 1 -> zoom in, < 1 -> zoom out; convert to a delta-like value
+      const scale = e.scale || 1;
+      if (gestureLastScale != null) {
+        const deltaScale = scale - gestureLastScale;
+        const delta = -deltaScale * 500; // tune factor to feel similar to wheel
+        ws.send('ZOOM,' + delta);
+      }
+      gestureLastScale = scale;
+    }, { passive: false });
+    window.addEventListener('gestureend', () => { gestureLastScale = null; }, { passive: true });
+
     setButtonState();
     loadScenes();
+    ensureJointsPolling();
+    fetchJoints();
   </script>
 </body>
 </html>
@@ -364,19 +510,33 @@ HTML_PAGE = """
 
 @app.before_request
 def log_req():
-    print(f"➡️  HTTP {request.method} {request.path}", flush=True)
+    # print(f"➡️  HTTP {request.method} {request.path}", flush=True)
+    return None
 
 @app.route("/viewer")
 def viewer():
-    return render_template_string(HTML_PAGE, current_scene=scene_path)
+    return render_template_string(HTML_PAGE, current_scene=scene_path, fps=FPS)
 
 @app.route("/scenes")
 def list_scenes():
     return jsonify(find_scene_xmls())
 
+@app.route("/joints")
+def list_joints():
+    # Return latest joint info with live 'current' values
+    with data_lock:
+        result = []
+        for ji in joints_info:
+            qpos_adr = ji.get("qpos_adr", -1)
+            current_value = float(data.qpos[qpos_adr]) if (isinstance(qpos_adr, int) and 0 <= qpos_adr < model.nq) else None
+            item = dict(ji)
+            item["current"] = current_value
+            result.append(item)
+        return jsonify(result)
+
 def generate_stream():
     global latest_frame
-    print("🌊 generate_stream() started", flush=True)
+    # print("🌊 generate_stream() started", flush=True)
     while True:
         frame = None
         with frame_lock:
@@ -389,7 +549,7 @@ def generate_stream():
                 frame +
                 b"\r\n"
             )
-            print(f"📤 Sent frame ({len(frame)} bytes)", flush=True)
+            # print(f"📤 Sent frame ({len(frame)} bytes)", flush=True)
         time.sleep(DT)
 
 @app.route("/video")
@@ -402,24 +562,22 @@ def video_feed():
     )
 
 def run_flask():
-    print("🌐 Starting Flask on http://127.0.0.1:5000", flush=True)
-    app.run(host="0.0.0.0", port=5000, threaded=True, use_reloader=False)
+    app.run(host="0.0.0.0", port=5050, threaded=True, use_reloader=False)
 
 # Utility to reset simulation safely
 def reset_simulation():
-    print("🔄 Resetting simulation", flush=True)
-    # Stop sim loop if running
+    # print("🔄 Resetting simulation", flush=True)
     simulation_event.clear()
     # Reset state
     with data_lock:
         mujoco.mj_resetData(model, data)
         mujoco.mj_forward(model, data)
-    print("✅ Simulation reset", flush=True)
+    # print("✅ Simulation reset", flush=True)
 
 # Load a new scene and safely rebuild model/data/scene/camera
 def load_scene(new_scene_path: str) -> bool:
-    global model, data, scene, cam, opt, render_recreate_renderer, scene_path, object_drag_active
-    print(f"🆕 Requested scene: {new_scene_path}", flush=True)
+    global model, data, scene, cam, opt, render_recreate_renderer, scene_path, object_drag_active, joints_info
+    # print(f"🆕 Requested scene: {new_scene_path}", flush=True)
     try:
         new_model = mujoco.MjModel.from_xml_path(new_scene_path)
         new_data = mujoco.MjData(new_model)
@@ -449,11 +607,26 @@ def load_scene(new_scene_path: str) -> bool:
                 mujoco.mj_forward(model, data)
             except Exception:
                 pass
+            # Refresh joint cache for the new model (without 'current')
+            joints_info = []
+            for i in range(model.njnt):
+                jname = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_JOINT, i)
+                jtype = JOINT_TYPES[int(model.jnt_type[i])]
+                qpos_adr = int(model.jnt_qposadr[i])
+                lower, upper = model.jnt_range[i]
+                joints_info.append({
+                    "index": int(i),
+                    "name": jname,
+                    "type": jtype,
+                    "qpos_adr": qpos_adr,
+                    "lower": float(lower),
+                    "upper": float(upper),
+                })
             mujoco.mjv_defaultPerturb(perturb)
             object_drag_active = False
             # Ask render loop to recreate renderer with the new model
             render_recreate_renderer = True
-        print("✅ Scene loaded", flush=True)
+        # print("✅ Scene loaded", flush=True)
         return True
     except Exception as e:
         print(f"❌ Failed to load scene: {e}", flush=True)
@@ -462,25 +635,25 @@ def load_scene(new_scene_path: str) -> bool:
 # ---------------- WebSocket for Camera ----------------
 async def ws_handler(websocket):
     global object_drag_active
-    print("🌐 WebSocket client connected")
+    # print("🌐 WebSocket client connected")
     try:
         async for msg in websocket:
             try:
                 if msg == "SIM_START":
                     simulation_event.set()
-                    print("▶️ Simulation started")
+                    # print("▶️ Simulation started")
                     continue
                 if msg == "SIM_STOP":
                     simulation_event.clear()
-                    print("⏸️ Simulation stopped")
+                    # print("⏸️ Simulation stopped")
                     continue
                 if msg == "SIM_TOGGLE":
                     if simulation_event.is_set():
                         simulation_event.clear()
-                        print("⏸️ Simulation stopped (toggle)")
+                        # print("⏸️ Simulation stopped (toggle)")
                     else:
                         simulation_event.set()
-                        print("▶️ Simulation started (toggle)")
+                        # print("▶️ Simulation started (toggle)")
                     continue
                 if msg == "SIM_RESET":
                     reset_simulation()
@@ -525,18 +698,32 @@ async def ws_handler(websocket):
                                     mujoco.mjv_initPerturb(model, data, perturb)
                                 except Exception:
                                     pass
-                                print(f"🖱️ Selected body {sel_body} at {relx:.3f},{1.0 - rely:.3f}")
+                                # print(f"🖱️ Selected body {sel_body} at {relx:.3f},{1.0 - rely:.3f}")
                             else:
                                 object_drag_active = False
-                                print(f"ℹ️ No hit at {relx:.3f},{1.0 - rely:.3f} (geomid={geomid[0]}, skinid={skinid[0]})")
+                                # print(f"ℹ️ No hit at {relx:.3f},{1.0 - rely:.3f} (geomid={geomid[0]}, skinid={skinid[0]})")
                         except Exception as e:
                             object_drag_active = False
-                            print("⚠️ Selection failed:", e)
+                            # print("⚠️ Selection failed:", e)
                     continue
                 if msg == "UP":
                     object_drag_active = False
                     perturb.active = 0
                     perturb.select = -1
+                    continue
+                if msg.startswith("ZOOM,"):
+                    parts = msg.split(",")
+                    delta = float(parts[1])
+                    # Positive deltaY typically means scroll down -> zoom out. Flip sign so up/pinch-out zooms in.
+                    with data_lock:
+                        try:
+                            # Exponential scaling feels better than linear. Tune sensitivity.
+                            scale = math.exp((delta) * 0.001)
+                            cam.distance = float(max(0.05, min(100.0, cam.distance * scale)))
+                            mujoco.mjv_updateScene(model, data, opt, perturb, cam, mujoco.mjtCatBit.mjCAT_ALL, scene)
+                            print(f"🔍 Zoom delta={delta:.3f} scale={scale:.5f} dist={cam.distance:.4f}")
+                        except Exception:
+                            pass
                     continue
                 if msg.startswith("MOVE,"):
                     parts = msg.split(",")
@@ -559,7 +746,8 @@ async def ws_handler(websocket):
                                 mujoco.mj_forward(model, data)
                                 mujoco.mjv_updateScene(model, data, opt, perturb, cam, mujoco.mjtCatBit.mjCAT_ALL, scene)
                             except Exception as e:
-                                print("⚠️ Perturb move failed:", e)
+                                # print("⚠️ Perturb move failed:", e)
+                                pass
                     else:
                         # Fallback to camera move
                         mujoco.mjv_moveCamera(
@@ -592,16 +780,18 @@ async def ws_handler(websocket):
                             mujoco.mjv_updateScene(model, data, opt, perturb, cam, mujoco.mjtCatBit.mjCAT_ALL, scene)
                         except Exception:
                             pass
-                    print(f"🎮 Camera moved {dx},{dy}")
+                    # print(f"🎮 Camera moved {dx},{dy}")
                     continue
             except Exception as e:
-                print("⚠️ Bad WS message:", msg, e)
+                # print("⚠️ Bad WS message:", msg, e)
+                pass
     except Exception as e:
-        print("❌ WS error:", e)
+        # print("❌ WS error:", e)
+        pass
 
 async def ws_main():
     async with websockets.serve(ws_handler, "0.0.0.0", 8765):
-        print("🚀 WebSocket at ws://127.0.0.1:8765")
+        # print("�� WebSocket at ws://127.0.0.1:8765")
         await asyncio.Future()  # run forever
 
 def start_ws():
@@ -611,7 +801,7 @@ def start_ws():
 
 # ---------------- Simulation Loop (real-time) ----------------
 def simulation_loop():
-    print("🧠 simulation_loop starting...", flush=True)
+    # print("🧠 simulation_loop starting...", flush=True)
     while True:
         # Block until simulation is requested
         simulation_event.wait()
@@ -631,7 +821,7 @@ def simulation_loop():
 # ---------------- Render Loop ----------------
 def render_loop():
     global latest_frame, WIDTH, HEIGHT, renderer, render_recreate_renderer
-    print("🎞️ render_loop starting...", flush=True)
+    # print("🎞️ render_loop starting...", flush=True)
 
     # Get screen dimensions dynamically
     import tkinter as tk
@@ -661,8 +851,8 @@ def render_loop():
     WIDTH = (WIDTH // 2) * 2
     HEIGHT = (HEIGHT // 2) * 2
 
-    print(f"🖥️ Screen dimensions: {screen_width}x{screen_height}")
-    print(f"🎬 Render dimensions: {WIDTH}x{HEIGHT}", flush=True)
+    # print(f"��️ Screen dimensions: {screen_width}x{screen_height}")
+    # print(f"�� Render dimensions: {WIDTH}x{HEIGHT}", flush=True)
 
     # Ensure MuJoCo offscreen framebuffer is large enough
     try:
@@ -670,14 +860,15 @@ def render_loop():
         model.vis.global_.offheight = int(HEIGHT)
         mujoco.mj_forward(model, data)
     except Exception as e:
-        print(f"⚠️ Could not set offscreen framebuffer: {e}", flush=True)
+        # print(f"⚠️ Could not set offscreen framebuffer: {e}", flush=True)
+        pass
 
     try:
         renderer = mujoco.Renderer(model, width=WIDTH, height=HEIGHT)
-        print("✅ Renderer created", flush=True)
+        # print("✅ Renderer created", flush=True)
     except ValueError as e:
-        print(f"❌ Renderer creation failed: {e}")
-        print("🔄 Falling back to smaller dimensions...")
+        # print(f"❌ Renderer creation failed: {e}")
+        # print("🔄 Falling back to smaller dimensions...")
         # Fallback to smaller dimensions
         WIDTH, HEIGHT = 1024, 576
         try:
@@ -687,7 +878,7 @@ def render_loop():
         except Exception:
             pass
         renderer = mujoco.Renderer(model, width=WIDTH, height=HEIGHT)
-        print("✅ Fallback renderer created", flush=True)
+        # print("✅ Fallback renderer created", flush=True)
 
     frame_id = 0
     while True:
@@ -702,9 +893,10 @@ def render_loop():
                     pass
                 try:
                     renderer = mujoco.Renderer(model, width=WIDTH, height=HEIGHT)
-                    print("🔁 Renderer recreated", flush=True)
+                    # print("�� Renderer recreated", flush=True)
                 except Exception as e:
-                    print(f"❌ Renderer recreate failed: {e}", flush=True)
+                    # print(f"❌ Renderer recreate failed: {e}", flush=True)
+                    pass
                 render_recreate_renderer = False
 
         # Only render; simulation runs in its own thread
@@ -715,8 +907,8 @@ def render_loop():
         if ok:
             with frame_lock:
                 latest_frame = jpg.tobytes()
-            if frame_id % 30 == 0:
-                print(f"📤 Stored frame {frame_id} ({len(latest_frame)} bytes)", flush=True)
+            # if frame_id % 30 == 0:
+            #     print(f"📤 Stored frame {frame_id} ({len(latest_frame)} bytes)", flush=True)
         frame_id += 1
         time.sleep(DT)
 
@@ -725,5 +917,5 @@ if __name__ == "__main__":
     threading.Thread(target=run_flask, daemon=True).start()
     threading.Thread(target=start_ws, daemon=True).start()
     threading.Thread(target=simulation_loop, daemon=True).start()
-    print("🚀 Open http://127.0.0.1:5000/viewer in your browser")
+    # print("�� Open http://127.0.0.1:5000/viewer in your browser")
     render_loop()
