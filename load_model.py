@@ -201,7 +201,8 @@ HTML_PAGE = """
       z-index: 20;
       max-height: 60vh;
       width: 360px;
-      overflow: auto;
+      overflow-y: auto;
+      overflow-x: hidden;
       padding: 8px;
       border-radius: 8px;
       background: rgba(0,0,0,0.55);
@@ -209,20 +210,25 @@ HTML_PAGE = """
       backdrop-filter: blur(4px);
       box-shadow: 0 2px 8px rgba(0,0,0,0.3);
       font-size: 12px;
+      scrollbar-width: thin; /* Firefox */
+      scrollbar-color: rgba(255,255,255,0.35) transparent;
     }
+    #jointsPanel::-webkit-scrollbar { width: 8px; }
+    #jointsPanel::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.35); border-radius: 8px; }
+    #jointsPanel::-webkit-scrollbar-track { background: transparent; }
     #jointsPanel table { width: 100%; border-collapse: collapse; }
     #jointsPanel th, #jointsPanel td { padding: 4px 6px; border-bottom: 1px solid rgba(255,255,255,0.15); text-align: left; }
     #jointsPanel th { position: sticky; top: 0; background: rgba(0,0,0,0.7); }
     #jointsPanel .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, \"Liberation Mono\", \"Courier New\", monospace; }
+    #jointSliders { margin-top: 8px; }
+    .sliderRow { display: grid; grid-template-columns: 1fr 160px 64px; align-items: center; gap: 8px; padding: 4px 0; border-bottom: 1px solid rgba(255,255,255,0.1); }
+    .sliderRow input[type=range] { width: 100%; }
+    .sliderRow .mono { text-align: right; }
   </style>
 </head>
 <body>
   <div class="container">
     <img id="video" src="/video" alt="stream">
-    <canvas id="overlay"></canvas>
-    <button id="simulateBtn" disabled>Start</button>
-    <button id="resetBtn" disabled>Reset</button>
-    <select id="sceneSelect" disabled></select>
     <div id="jointsPanel">
       <table>
         <thead>
@@ -230,7 +236,12 @@ HTML_PAGE = """
         </thead>
         <tbody id="jointsBody"></tbody>
       </table>
+      <div id="jointSliders"></div>
     </div>
+    <canvas id="overlay"></canvas>
+    <button id="simulateBtn" disabled>Start</button>
+    <button id="resetBtn" disabled>Reset</button>
+    <select id="sceneSelect" disabled></select>
   </div>
   <script>
     let ws = new WebSocket("ws://127.0.0.1:8765");
@@ -246,6 +257,7 @@ HTML_PAGE = """
     const resetBtn = document.getElementById('resetBtn');
     const sceneSelect = document.getElementById('sceneSelect');
     const jointsBody = document.getElementById('jointsBody');
+    const slidersContainer = document.getElementById('jointSliders');
     let jointsTimer = null;
     let pinchStartDist = null; // for touch screens
     let gestureLastScale = null; // for trackpad pinch (WebKit gesture)
@@ -253,6 +265,7 @@ HTML_PAGE = """
     function renderJoints(rows) {
       if (!Array.isArray(rows)) return;
       const frag = document.createDocumentFragment();
+      const slidersFrag = document.createDocumentFragment();
       for (const j of rows) {
         const tr = document.createElement('tr');
         tr.innerHTML = `
@@ -263,8 +276,32 @@ HTML_PAGE = """
           <td class="mono">${j.upper != null ? j.upper.toFixed(4) : ''}</td>
         `;
         frag.appendChild(tr);
+
+        if (j.type === 'hinge' || j.type === 'slide') {
+          const row = document.createElement('div');
+          row.className = 'sliderRow';
+          const label = document.createElement('div');
+          label.textContent = j.name ?? '';
+          const input = document.createElement('input');
+          input.type = 'range';
+          const lower = Number.isFinite(j.lower) ? j.lower : -Math.PI;
+          const upper = Number.isFinite(j.upper) ? j.upper : Math.PI;
+          input.min = lower;
+          input.max = upper;
+          input.step = (upper - lower) / 200 || 0.001;
+          input.value = (j.current != null) ? j.current : lower;
+          input.dataset.index = j.index;
+          const val = document.createElement('div');
+          val.className = 'mono';
+          val.textContent = (j.current != null) ? j.current.toFixed(4) : '';
+          row.appendChild(label);
+          row.appendChild(input);
+          row.appendChild(val);
+          slidersFrag.appendChild(row);
+        }
       }
       jointsBody.replaceChildren(frag);
+      slidersContainer.replaceChildren(slidersFrag);
     }
 
     async function fetchJoints() {
@@ -272,6 +309,20 @@ HTML_PAGE = """
         const res = await fetch('/joints', { cache: 'no-store' });
         const rows = await res.json();
         renderJoints(rows);
+        // Update slider values live without rebuilding DOM for smoother UI
+        const sliderRows = slidersContainer.querySelectorAll('.sliderRow');
+        for (const row of sliderRows) {
+          const input = row.querySelector('input[type="range"]');
+          const val = row.querySelector('.mono');
+          if (!input || !val) continue;
+          const idx = Number(input.dataset.index);
+          const j = rows.find(r => r.index === idx);
+          if (!j) continue;
+          if (typeof j.current === 'number' && !Number.isNaN(j.current)) {
+            input.value = j.current;
+            val.textContent = j.current.toFixed(4);
+          }
+        }
       } catch (e) {}
     }
 
@@ -471,6 +522,9 @@ HTML_PAGE = """
     // Use a window-level wheel listener so the event isn't swallowed by the image overlay
     window.addEventListener('wheel', e => {
       if (ws.readyState !== WebSocket.OPEN) return;
+      // Ignore wheel events inside joints panel so it scrolls instead of zooming
+      const jp = document.getElementById('jointsPanel');
+      if (jp && (e.target === jp || jp.contains(e.target))) return;
       e.preventDefault();
       // Normalize delta; ctrlKey often indicates pinch-zoom on trackpads
       let delta = e.deltaY || 0;
@@ -487,6 +541,8 @@ HTML_PAGE = """
     }, { passive: false });
     window.addEventListener('gesturechange', e => {
       if (ws.readyState !== WebSocket.OPEN) return;
+      const jp = document.getElementById('jointsPanel');
+      if (jp && (e.target === jp || jp.contains(e.target))) return;
       e.preventDefault();
       // scale > 1 -> zoom in, < 1 -> zoom out; convert to a delta-like value
       const scale = e.scale || 1;
