@@ -1,0 +1,1 @@
+"""API blueprints for MJPEG video, joints, and scenes endpoints.""" 

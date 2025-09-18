@@ -1,0 +1,68 @@
+html, body, #root {
+  margin: 0;
+  padding: 0;
+  width: 100vw;
+  height: 100vh;
+  background: #000;
+  overflow: hidden;
+  font-family: -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif;
+}
+
+.root {
+  position: relative;
+  width: 100vw;
+  height: 100vh;
+}
+
+.video {
+  position: absolute;
+  top: 0; left: 0; right: 0; bottom: 0;
+  width: 100vw;
+  height: 100vh;
+  object-fit: cover;
+  user-select: none;
+  pointer-events: none;
+}
+
+.overlay {
+  position: absolute;
+  top: 0; left: 0; right: 0; bottom: 0;
+  width: 100vw;
+  height: 100vh;
+  z-index: 10;
+  cursor: grab;
+  touch-action: none;
+}
+.overlay:active { cursor: grabbing; }
+
+.controlBar {
+  position: absolute;
+  top: 16px;
+  left: 16px;
+  z-index: 20;
+  display: flex;
+  gap: 8px;
+}
+
+.jointsPanel {
+  position: absolute;
+  top: 60px;
+  right: 16px;
+  z-index: 30; /* ensure above canvas */
+  max-height: 60vh;
+  width: 520px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 8px;
+  border-radius: 8px;
+  background: rgba(0,0,0,0.55);
+  color: #fff;
+  backdrop-filter: blur(4px);
+  box-shadow: 0 2px 8px rgba(0,0,0,0.3);
+  font-size: 12px;
+}
+
+.jointsPanelInner .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace; }
+.jointsPanelInner .sliderRow { display: grid; grid-template-columns: 1fr 64px 160px 64px; align-items: center; gap: 8px; padding: 4px 0; border-bottom: 1px solid rgba(255,255,255,0.1); }
+.jointsPanelInner input[type=range] { width: 100%; cursor: pointer; }
+.jointsPanelInner .label { cursor: pointer; } 
