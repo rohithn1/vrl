@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import math
 import os
+import struct
 import threading
 import time
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Callable
 
 import cv2
 import mujoco
@@ -19,6 +20,7 @@ class MuJoCoEngine:
     - Produce an MJPEG stream by rendering frames offscreen at the target FPS
     - Step physics in real time while simulation is marked running
     - Handle interaction commands (pick/drag, camera move/zoom) and temporary highlighting
+    - Optionally broadcast raw RGB frames over WebSocket to reduce backend encoding overhead
     """
 
     JOINT_TYPES = ["free", "ball", "slide", "hinge"]
@@ -44,6 +46,9 @@ class MuJoCoEngine:
         self.latest_frame: Optional[bytes] = None
         self.renderer: Optional[mujoco.Renderer] = None
         self.render_recreate_renderer = False
+
+        # Broadcaster for raw frames over WS (set by ws server)
+        self._frame_broadcaster: Optional[Callable[[bytes], None]] = None
 
         # Interaction state
         self.perturb = mujoco.MjvPerturb()
@@ -412,7 +417,7 @@ class MuJoCoEngine:
                 time.sleep(0.001)
 
     def _render_loop(self) -> None:
-        """Render frames, apply transient highlights, encode as JPEG, and publish to `latest_frame`."""
+        """Render frames, apply transient highlights, encode as JPEG, publish latest_frame, and broadcast raw frames."""
         frame_id = 0
         while True:
             if self.render_recreate_renderer:
@@ -466,10 +471,34 @@ class MuJoCoEngine:
                     except Exception:
                         pass
             if img is not None:
+                # JPEG for MJPEG endpoint
                 ok, jpg = cv2.imencode(".jpg", img[..., ::-1])
                 if ok:
                     with self.frame_lock:
                         self.latest_frame = jpg.tobytes()
+                # Raw RGB broadcast over WS
+                if self._frame_broadcaster is not None:
+                    rgb = img.copy()
+                    if rgb.shape[-1] == 4:
+                        rgb = rgb[..., :3]
+                    # Ensure dtype and contiguity (Renderer should return uint8 RGB, but be robust)
+                    try:
+                        if rgb.dtype != np.uint8:
+                            if np.issubdtype(rgb.dtype, np.floating):
+                                max_val = float(np.max(rgb)) if rgb.size else 1.0
+                                scale = 255.0 if max_val <= 1.0 else 1.0
+                                rgb = np.clip(rgb * scale, 0, 255).astype(np.uint8)
+                            else:
+                                rgb = rgb.astype(np.uint8, copy=False)
+                        rgb = np.ascontiguousarray(rgb)
+                    except Exception:
+                        pass
+                    h, w, c = rgb.shape
+                    header = struct.pack("<IIII", w, h, c, frame_id)
+                    try:
+                        self._frame_broadcaster(header + rgb.tobytes())
+                    except Exception:
+                        pass
             frame_id += 1
             time.sleep(self.dt)
 
@@ -488,4 +517,8 @@ class MuJoCoEngine:
 
     def run_render_loop_forever(self) -> None:
         """Run the render loop on the current thread (blocks forever)."""
-        self._render_loop() 
+        self._render_loop()
+
+    def set_frame_broadcaster(self, broadcaster: Optional[Callable[[bytes], None]]) -> None:
+        """Register a callback used to broadcast raw RGB frame bytes to websocket clients."""
+        self._frame_broadcaster = broadcaster 

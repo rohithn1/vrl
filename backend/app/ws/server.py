@@ -2,27 +2,22 @@ from __future__ import annotations
 
 import asyncio
 import json
-from typing import Any
+from typing import Any, Set
 
 import websockets
 
 
-async def _handle_ws(websocket, engine) -> None:
+async def _handle_ws(websocket, engine, clients: Set) -> None:
     """Handle a WebSocket connection; expects JSON messages with `type` and optional `payload`.
 
-    Example messages:
-    - {"type": "SIM_START"}
-    - {"type": "SIM_STOP"}
-    - {"type": "SET_SCENE", "payload": {"path": "/abs/path.xml"}}
-    - {"type": "DOWN", "payload": {"rx": 0.5, "ry": 0.5, "button": 0}}
-    - {"type": "UP"}
-    - {"type": "MOVE", "payload": {"dx": 1, "dy": 2}}
-    - {"type": "ZOOM", "payload": {"delta": 120}}
-    - {"type": "SET_JOINT", "payload": {"index": 0, "value": 0.1}}
-    - {"type": "HILITE", "payload": {"jointIndex": 3}}
+    Also registers the client for binary frame broadcasts.
     """
+    clients.add(websocket)
     try:
         async for raw in websocket:
+            # If incoming message is bytes, ignore (we only send binary frames)
+            if isinstance(raw, (bytes, bytearray)):
+                continue
             try:
                 msg = json.loads(raw)
             except Exception:
@@ -70,22 +65,53 @@ async def _handle_ws(websocket, engine) -> None:
                 delta = payload.get("delta")
                 if isinstance(delta, (int, float)):
                     engine.handle_zoom(float(delta))
-            # No responses needed for now; could send acks or state later
     except Exception:
         pass
+    finally:
+        try:
+            clients.remove(websocket)
+        except KeyError:
+            pass
 
 
 def start_websocket_server(engine, host: str = "0.0.0.0", port: int = 8765) -> None:
     """Start an asyncio-based WebSocket server bound to the provided host/port.
 
-    This call blocks the current thread and runs forever. It should be invoked
-    in a dedicated daemon thread from the Flask app factory.
+    Exposes a thread-safe `engine` frame broadcaster that pushes binary frames
+    to all connected websocket clients.
     """
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
 
+    clients: Set[websockets.WebSocketServerProtocol] = set()
+
     async def _run():
-        async with websockets.serve(lambda ws: _handle_ws(ws, engine), host, port):
+        async with websockets.serve(lambda ws: _handle_ws(ws, engine, clients), host, port, max_size=None):
             await asyncio.Future()
+
+    # Provide a broadcaster to the engine that can be called from any thread
+    def broadcast_bytes(data: bytes) -> None:
+        async def _broadcast(payload: bytes):
+            dead = []
+            for ws in list(clients):
+                try:
+                    await ws.send(payload)
+                except Exception:
+                    dead.append(ws)
+            for ws in dead:
+                try:
+                    clients.remove(ws)
+                except KeyError:
+                    pass
+        try:
+            asyncio.run_coroutine_threadsafe(_broadcast(data), loop)
+        except RuntimeError:
+            pass
+
+    # Attach broadcaster
+    try:
+        engine.set_frame_broadcaster(broadcast_bytes)
+    except Exception:
+        pass
 
     loop.run_until_complete(_run()) 

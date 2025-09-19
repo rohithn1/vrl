@@ -14,8 +14,8 @@ export const VideoCanvas: React.FC<Props> = ({ attachToCanvasId, onDown, onUp, o
 
   useEffect(() => {
     const canvas = document.getElementById(attachToCanvasId) as HTMLCanvasElement | null
-    const imgEl = document.querySelector('img.video') as HTMLImageElement | null
-    if (!canvas || !imgEl) return
+    const visEl = document.querySelector('canvas.video') as HTMLCanvasElement | null
+    if (!canvas || !visEl) return
 
     const ctx = canvas.getContext('2d')
 
@@ -27,12 +27,12 @@ export const VideoCanvas: React.FC<Props> = ({ attachToCanvasId, onDown, onUp, o
     window.addEventListener('resize', resize)
 
     const relXY = (clientX: number, clientY: number) => {
-      const rect = imgEl.getBoundingClientRect()
-      const iw = imgEl.naturalWidth || rect.width
-      const ih = imgEl.naturalHeight || rect.height
+      const rect = visEl.getBoundingClientRect()
+      const iw = (visEl as HTMLCanvasElement).width || rect.width
+      const ih = (visEl as HTMLCanvasElement).height || rect.height
       const vw = rect.width
       const vh = rect.height
-      const fit = (getComputedStyle(imgEl).objectFit || 'cover').toLowerCase()
+      const fit = (getComputedStyle(visEl).objectFit || 'cover').toLowerCase()
       const scale = (fit === 'cover') ? Math.max(vw / iw, vh / ih) : Math.min(vw / iw, vh / ih)
       const dispW = iw * scale
       const dispH = ih * scale
