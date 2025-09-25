@@ -10,6 +10,7 @@ export const App: React.FC = () => {
   const [meta, setMeta] = useState<Meta | null>(null)
   const [scenes, setScenes] = useState<SceneInfo[]>([])
   const [joints, setJoints] = useState<Joint[]>([])
+  const [simRunning, setSimRunning] = useState<boolean>(false)
   const wsUrl = meta?.ws_url || 'ws://127.0.0.1:8765'
   const videoCanvasRef = useRef<HTMLCanvasElement | null>(null)
 
@@ -74,17 +75,19 @@ export const App: React.FC = () => {
     <div className="root">
       <canvas ref={videoCanvasRef} className="video" />
       <canvas id="overlay" className="overlay" />
-      <div className="jointsPanel">
-        <JointsPanel joints={joints} onSetJoint={(index, value) => send('SET_JOINT', { index, value })} onHilite={(jointIndex) => send('HILITE', { jointIndex })} />
+      <div className="simControls">
+        <ControlBar
+          scenes={scenes}
+          simRunning={simRunning}
+          onStart={() => { send('SIM_START'); setSimRunning(true) }}
+          onStop={() => { send('SIM_STOP'); setSimRunning(false) }}
+          onReset={() => { send('SIM_RESET'); setSimRunning(false) }}
+          onSelectScene={(path) => { send('SET_SCENE', { path }); setSimRunning(false) }}
+        />
+        <div className="jointsPanel">
+          <JointsPanel joints={joints} onSetJoint={(index, value) => send('SET_JOINT', { index, value })} onHilite={(jointIndex) => send('HILITE', { jointIndex })} />
+        </div>
       </div>
-      <ControlBar
-        scenes={scenes}
-        simRunning={false}
-        onStart={() => send('SIM_START')}
-        onStop={() => send('SIM_STOP')}
-        onReset={() => send('SIM_RESET')}
-        onSelectScene={(path) => send('SET_SCENE', { path })}
-      />
       <VideoCanvas onDown={(rx, ry, button) => send('DOWN', { rx, ry, button })}
                    onUp={() => send('UP')}
                    onMove={(dx, dy) => send('MOVE', { dx, dy })}
